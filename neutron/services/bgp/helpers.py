@@ -131,6 +131,14 @@ def get_lrp_name(from_name, to_name):
     return f'bgp-lrp-{from_name}-to-{to_name}'
 
 
+def get_lsp_name(from_name, to_name):
+    return f'bgp-lsp-{from_name}-to-{to_name}'
+
+
+def get_lsp_localnet_name(switch_name):
+    return f'bgp-lsp-{switch_name}-localnet'
+
+
 def get_hcg_name(hostname):
     return f'bgp-hcg-{hostname}'
 
@@ -148,3 +156,36 @@ def get_chassis_index(chassis):
         LOG.error(msg)
         # TODO(jlibosva): Use resource types for custom exceptions
         raise exceptions.ReconcileError(msg)
+
+
+def get_chassis_bgp_peer_mapping(chassis):
+    bgp_peer_mapping = {}
+    try:
+        peer_connections = chassis.external_ids[
+            constants.CHASSIS_PEER_CONNECTIONS]
+    except KeyError:
+        LOG.warning("Chassis %s has no BGP connection", chassis.name)
+        return bgp_peer_mapping
+
+    if not peer_connections:
+        LOG.warning("Chassis %s has empty BGP connection", chassis.name)
+        return bgp_peer_mapping
+
+    for connection in peer_connections.split(','):
+        try:
+            network_name, source_ip, peer_ip = connection.split(';', 3)
+        except ValueError:
+            LOG.warning("Invalid BGP peer mapping %s for chassis %s",
+                        connection, chassis.name)
+            continue
+
+        try:
+            netaddr.IPNetwork(source_ip)
+            netaddr.IPAddress(peer_ip)
+        except netaddr.core.AddrFormatError:
+            LOG.warning("Invalid BGP peer mapping %s for chassis %s",
+                        connection, chassis.name)
+            continue
+        bgp_peer_mapping[network_name] = (source_ip, peer_ip)
+
+    return bgp_peer_mapping
