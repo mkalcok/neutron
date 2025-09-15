@@ -20,6 +20,7 @@ import tempfile
 from oslo_config import cfg
 from ovsdbapp.backend.ovs_idl import connection
 from ovsdbapp.backend.ovs_idl import idlutils
+from ovsdbapp import event
 from ovsdbapp import venv
 
 from neutron.conf.plugins.ml2.drivers.ovn import ovn_conf
@@ -28,10 +29,19 @@ from neutron.services.bgp import ovn as bgp_ovn
 from neutron.tests.functional import base as n_base
 from neutron.tests.functional.services.bgp import fixtures
 
-idl_schema_map = {
-    'OVN_Northbound': bgp_ovn.OvnNbIdl,
-    'OVN_Southbound': bgp_ovn.OvnSbIdl,
-}
+
+class OvsTestIdl(connection.OvsdbIdl):
+    tables = ['Open_vSwitch', 'Bridge', 'Port', 'Interface']
+
+    def __init__(self, connection_string):
+        helper = idlutils.get_schema_helper(connection_string, 'Open_vSwitch')
+        for table in self.tables:
+            helper.register_table(table)
+        self.notify_handler = event.RowEventHandler()
+        super().__init__(connection_string, helper)
+
+    def notify(self, event, row, updates=None):
+        self.notify_handler.notify(event, row, updates)
 
 
 def requires_ovn_version_with_bgp():
@@ -48,6 +58,11 @@ def requires_ovn_version_with_bgp():
 
 class BaseBgpIDLTestCase(n_base.BaseLoggingTestCase):
     schemas = []
+    idl_schema_map = {
+        'OVN_Northbound': bgp_ovn.OvnNbIdl,
+        'OVN_Southbound': bgp_ovn.OvnSbIdl,
+        'Open_vSwitch': OvsTestIdl,
+    }
 
     def setUp(self):
         ovn_conf.register_opts()
@@ -57,7 +72,7 @@ class BaseBgpIDLTestCase(n_base.BaseLoggingTestCase):
         self.create_idls()
 
     def create_connection(self, schema):
-        idl = idl_schema_map[schema](self._schema_map[schema])
+        idl = self.idl_schema_map[schema](self._schema_map[schema])
         return connection.Connection(idl, timeout=10)
 
     def setup_venv(self):
