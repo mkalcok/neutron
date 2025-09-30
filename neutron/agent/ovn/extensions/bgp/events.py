@@ -18,7 +18,9 @@ from ovsdbapp.backend.ovs_idl import event as row_event
 
 from neutron._i18n import _
 from neutron.agent.ovn.agent import ovsdb
+from neutron.common.ovn import constants as ovn_const
 from neutron.services.bgp import constants
+
 
 LOG = log.getLogger(__name__)
 
@@ -172,3 +174,35 @@ class NewBgpBridgeEvent(BGPAgentEvent):
     def run(self, event, row, old):
         bgp_bridge = self.bgp_agent.create_bgp_bridge(row.name)
         bgp_bridge.discover_bgp_peer_in_thread()
+
+
+class PortBindingLrpMacEvent(BGPAgentEvent):
+    """Port_Binding update event - set LRP MAC."""
+    TABLE = 'Port_Binding'
+    EVENTS = (BGPAgentEvent.ROW_CREATE, BGPAgentEvent.ROW_UPDATE,)
+
+    def __init__(self, agent_api):
+        super().__init__(agent_api)
+        self.chassis = ovsdb.get_own_chassis_name(agent_api.ovs_idl)
+
+    def match_fn(self, event, row, old):
+        if not super().match_fn(event, row, old):
+            return False
+        if row.type != ovn_const.PB_TYPE_L3GATEWAY:
+            return False
+        if row.chassis and row.chassis[0].name != self.chassis:
+            return False
+        if constants.BGP_CHASSIS_NETWORK_NAME not in row.external_ids:
+            return False
+        return True
+
+    def run(self, event, row, old):
+        lrp_mac = row.mac[0].split(' ', 1)[0]
+        network_name = row.external_ids[constants.BGP_CHASSIS_NETWORK_NAME]
+        try:
+            bridge = self.bgp_agent.bgp_bridges[network_name]
+        except KeyError:
+            LOG.warning("No BGP bridge found for network %s", network_name)
+            return
+        bridge.lrp_mac = lrp_mac
+        bridge.configure_flows()

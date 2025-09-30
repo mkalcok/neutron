@@ -23,6 +23,7 @@ from oslo_log import log
 from neutron.agent.common import ovs_lib
 from neutron.agent.linux import ip_lib
 from neutron.agent.ovn.extensions.bgp import exceptions as exc
+from neutron.common.ovn import constants as ovn_const
 from neutron.services.bgp import constants
 
 LOG = log.getLogger(__name__)
@@ -88,6 +89,7 @@ class BGPChassisBridge(Bridge):
         super().__init__(bgp_agent_api, name)
         self.stop_bgp_discovery_event = threading.Event()
         self.bgp_discovery_thread = None
+        self.lrp_mac = self._get_lrp_mac()
 
     def __str__(self):
         return f"BGPChassisBridge(name={self.name})"
@@ -103,6 +105,20 @@ class BGPChassisBridge(Bridge):
         return [netaddr.IPNetwork(ip['cidr'])
                 for ip in ip_lib.get_devices_with_ip(
                     namespace=None, name=self.name)]
+
+    def _get_lrp_mac(self):
+        ext_ids = {constants.BGP_CHASSIS_NETWORK_NAME: self.name}
+        port_bindings = self.sb_idl.db_find_rows(
+            'Port_Binding',
+            ('type', '=', ovn_const.PB_TYPE_L3GATEWAY),
+            ('external_ids', '=', ext_ids)).execute(
+                check_error=True)
+        for pb in port_bindings:
+            if (pb.external_ids.get(
+                    constants.BGP_CHASSIS_NETWORK_NAME) == self.name):
+                return pb.mac[0].split(' ', 1)[0]
+
+        return None
 
     def discover_bgp_peer_in_thread(self):
         """Spawn a thread to discover the BGP peer IP"""

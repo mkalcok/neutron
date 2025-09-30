@@ -20,21 +20,41 @@ import netaddr
 
 from neutron.agent.linux import ip_lib
 from neutron.agent.ovn.extensions.bgp import bridge
+from neutron.agent.ovsdb import impl_idl
 from neutron.common import utils
+from neutron.services.bgp import ovn as bgp_ovn
 from neutron.tests.common.exclusive_resources import ip_network
 from neutron.tests.common import net_helpers
-from neutron.tests.functional import base
+from neutron.tests.functional.services import bgp as base
+
+
+class FakeAgentApi:
+    def __init__(self, sb_idl):
+        self.sb_idl = sb_idl
+        self.ovs_idl = impl_idl.api_factory()
 
 
 class FakeBgpAgentApi:
-    def __init__(self):
+    def __init__(self, sb_idl):
+        self.agent_api = FakeAgentApi(sb_idl)
         self.chassis_peer_connections = None
 
     def add_chassis_peer_connections(self, peer_connection):
         self.chassis_peer_connections = peer_connection
 
 
-class BgpConnectionTestHelper(base.BaseSudoTestCase):
+class BgpTestCaseWithIdls(base.BaseBgpIDLTestCase):
+    schemas = ['OVN_Southbound']
+
+    def setUp(self):
+        bgp_ovn.OvnSbIdl.tables = ('Port_Binding',)
+        try:
+            super().setUp()
+        finally:
+            bgp_ovn.OvnSbIdl.tables = bgp_ovn.OVN_SB_TABLES
+
+
+class BgpConnectionTestHelper(BgpTestCaseWithIdls):
     def setUp(self):
         super().setUp()
         test_network = self.useFixture(
@@ -111,13 +131,13 @@ class FindBgpConnectionsTestCase(BgpConnectionTestHelper):
         )
 
 
-class BGPChassisBridgeTestCase(BgpConnectionTestHelper):
+class BGPChassisBridgeConnectionTestCase(BgpConnectionTestHelper):
     def setUp(self):
         super().setUp()
-        agent_api = FakeBgpAgentApi()
         self.addCleanup(self._cleanup)
         self.bgp_bridge = bridge.BGPChassisBridge(
-            agent_api, self.test_bridge.br_name)
+            FakeBgpAgentApi(self.sb_api),
+            self.test_bridge.br_name)
 
     def _cleanup(self):
         if hasattr(self, 'bgp_bridge'):
