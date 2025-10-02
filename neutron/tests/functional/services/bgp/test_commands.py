@@ -415,7 +415,7 @@ class ReconcileMainRouterCommandTestCase(NbCommandsBase):
         self.assertEqual(router.name, router_name)
         self.assertEqual(router.options.get('dynamic-routing'), 'true')
         self.assertEqual(router.options.get('dynamic-routing-redistribute'),
-                         'connected-as-host,nat')
+                         constants.BGP_ROUTER_REDISTRIBUTE)
 
     def test_reconcile_main_router_with_dynamic_routing(self):
         router_name = commands.ReconcileMainRouterCommand.get_name()
@@ -748,7 +748,7 @@ class ConnectRouterToSwitchCommandTestCase(NbCommandsBase):
         self.assertEqual(lrp_name, lsp.options.get('router-port'))
 
     def test_connect_router_to_switch_with_ip(self):
-        lrp_ip = '192.168.1.1/24'
+        lrp_ip = ['192.168.1.1/24']
 
         commands.ConnectRouterToSwitchCommand(
             self.nb_api, self.lr_name, self.ls_name, self.lrp_mac, lrp_ip
@@ -757,7 +757,7 @@ class ConnectRouterToSwitchCommandTestCase(NbCommandsBase):
         lrp_name = helpers.get_lrp_name(self.lr_name, self.ls_name)
         lrp = self.nb_api.lrp_get(lrp_name).execute(check_error=True)
         self.assertEqual(self.lrp_mac, lrp.mac)
-        self.assertEqual([lrp_ip], lrp.networks)
+        self.assertEqual(lrp_ip, lrp.networks)
 
     @bgp.requires_ovn_version_with_bgp()
     def test_connect_existing_with_different_attributes(self):
@@ -806,7 +806,7 @@ class ConnectChassisRouterToSwitchCommandTestCase(NbCommandsBase):
 
     def test_sets_external_ids(self):
         network_name = _get_unique_name()
-        lrp_ip = '192.168.1.1/24'
+        lrp_ip = ['192.168.1.1/24']
         commands.ConnectChassisRouterToSwitchCommand(
             self.nb_api, self.lr_name, self.ls_name, self.lrp_mac,
             lrp_ip, network_name

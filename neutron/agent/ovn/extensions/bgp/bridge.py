@@ -162,6 +162,7 @@ class BGPChassisBridge(Bridge):
                     constants.BGP_CHASSIS_NETWORK_NAME) == self.name):
                 return pb.mac[0].split(' ', 1)[0]
 
+        LOG.debug("LRP MAC does not exist yet for %s", self.name)
         return None
 
     def _get_bridge_ofports_per_type(self, type):
@@ -172,6 +173,8 @@ class BGPChassisBridge(Bridge):
     def _get_bridge_patch_port_ofport(self):
         patch_ports_ofports = self._get_bridge_ofports_per_type('patch')
         if len(patch_ports_ofports) != 1:
+            LOG.debug("The patch port for bridge %s does not exist yet",
+                      self.name)
             return None
         return patch_ports_ofports[0]
 
@@ -261,6 +264,25 @@ class BGPChassisBridge(Bridge):
         peer_connections = self.get_bgp_connection_tuple()
         return f'{self.name};{peer_connections[0]};{peer_connections[1]}'
 
+    def _check_requirements_met(self):
+        if not self.exists:
+            LOG.error("BGP bridge %s does not exist", self.name)
+            return
+
+        if not self.nic_ofport:
+            LOG.error("No NIC port found for %s", self.name)
+            return False
+
+        if not self.patch_port_ofport:
+            LOG.error("No patch port found for %s", self.name)
+            return False
+
+        if not self.lrp_mac:
+            LOG.error("No LRP MAC found for %s", self.name)
+            return False
+
+        return True
+
     def _get_flows_for_lrp(self):
         if not self.lrp_mac:
             LOG.error("No LRP MAC map found for %s", self.name)
@@ -314,13 +336,10 @@ class BGPChassisBridge(Bridge):
 
         return flows
 
-    @utils.throttler()
     def configure_flows(self):
         # The resulting openflows rules that will be written to a temporary
         # file and applied to the bridge.
-        if not self.exists:
-            LOG.warning("BGP bridge %s does not exist, skipping installing "
-                        "flows", self.name)
+        if not self._check_requirements_met():
             return
 
         LOG.debug("configuring BGP bridge flows for %s", self.name)

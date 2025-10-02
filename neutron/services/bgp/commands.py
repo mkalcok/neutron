@@ -16,18 +16,22 @@
 import uuid
 
 from oslo_log import log
-from ovsdbapp.backend.ovs_idl import command as cmd
+from ovsdbapp.backend.ovs_idl import command as ovs_cmd
 from ovsdbapp.backend.ovs_idl import idlutils
 from ovsdbapp.backend.ovs_idl import rowview
 from ovsdbapp.schema.ovn_northbound import commands as nb_cmd
 
-from neutron.common.ovn import constants as ovn_constants
+from neutron.common.ovn import constants as ovn_const
 from neutron.conf.services import bgp as bgp_config
 from neutron.services.bgp import constants
 from neutron.services.bgp import exceptions
 from neutron.services.bgp import helpers
 
 LOG = log.getLogger(__name__)
+
+DEAD_MAC = '00:de:ad:de:ad:00'
+FAKE_ROUTER_NAME = 'fake-router'
+FAKE_ROUTER_MAC_PREFIX = '00:00:01'
 
 
 def _run_idl_command(cmd, txn):
@@ -83,6 +87,8 @@ class _LrpAddCommand(nb_cmd.LrpAddCommand):
         self.result.mac = self.mac
         self.result.networks = self.networks
         self.result.peer = self.peer
+        if 'external_ids' not in self.columns:
+            self.columns['external_ids'] = {}
         self.set_columns(self.result, **self.columns)
 
 
@@ -100,9 +106,15 @@ class _HAChassisGroupAddCommand(nb_cmd.HAChassisGroupAddCommand):
 
 
 class CreateSwitchWithLocalnetCommand(_LsAddCommand):
-    def __init__(self, api, name, network_name):
+    def __init__(self, api, name, network_name, external_ids=None,
+                 related_resource=None):
         super().__init__(api, name, may_exist=True)
         self.network_name = network_name
+        self.columns = {'external_ids': external_ids or {}}
+        self.related_resource = related_resource
+        if self.related_resource:
+            self.columns['external_ids'][constants.RELATED_RESOURCE_TAG] = (
+                str(self.related_resource.uuid))
 
     def run_idl(self, txn):
         super().run_idl(txn)
@@ -113,11 +125,12 @@ class CreateSwitchWithLocalnetCommand(_LsAddCommand):
 
 
 class CreateLspLocalnetCommand(_LspAddCommand):
-    def __init__(self, api, switch_name, network_name):
+    def __init__(self, api, switch_name, network_name, related_resource=None):
         self.localnet_lsp_name = helpers.get_lsp_localnet_name(switch_name)
         super().__init__(
             api, switch_name, self.localnet_lsp_name, may_exist=True)
         self.network_name = network_name
+        self.related_resource = related_resource
 
     def run_idl(self, txn):
         super().run_idl(txn)
@@ -130,15 +143,278 @@ class CreateLspLocalnetCommand(_LspAddCommand):
             'addresses': [ovn_constants.UNKNOWN_ADDR],
         }
 
+        if self.related_resource:
+            columns['external_ids'] = {
+                constants.RELATED_RESOURCE_TAG: str(
+                    self.related_resource.uuid),
+            }
+
         self.set_columns(lsp, **columns)
 
 
 class _LrRouteAddCommand(nb_cmd.LrRouteAddCommand):
+    def __init__(self, *args, **kwargs):
+        self.external_ids = kwargs.pop('external_ids', {})
+        super().__init__(*args, **kwargs)
+
     def run_idl(self, txn):
         super().run_idl(txn)
         if isinstance(self.result, uuid.UUID):
             self.result = self.api.lookup(
                 'Logical_Router_Static_Route', self.result)
+
+        for key, value in self.external_ids.items():
+            self.result.setkey('external_ids', key, value)
+
+
+class ReconcileNeutronSwitchCommand(ovs_cmd.BaseCommand):
+    def __init__(self, api, n_switch, gw_ips):
+        super().__init__(api)
+        self.n_switch = n_switch
+        self.router_name = bgp_config.get_main_router_name()
+        self.gw_ips = gw_ips
+
+        self.network_name, vlan_tag = self.get_provider_data()
+        mm = helpers.LrpMacManager.get_instance()
+        self.lrp_mac = mm.get_mac_address(FAKE_ROUTER_NAME, vlan_tag)
+        self.interconnect_switch_name = (
+            helpers.get_provider_interconnect_switch_name(self.n_switch.name))
+
+    def get_provider_data(self):
+        for port in self.n_switch.ports:
+            if port.type == ovn_const.LSP_TYPE_LOCALNET:
+                try:
+                    vlan_tag = port.tag[0]
+                except IndexError:
+                    vlan_tag = 0
+                return port.options['network_name'], vlan_tag
+        raise ValueError(
+            f"No localnet port found for switch {self.n_switch.name}")
+
+    def run_idl(self, txn):
+        ConnectRouterToSwitchCommand(
+            self.api,
+            self.router_name,
+            self.n_switch.name,
+            DEAD_MAC,
+            related_resource=self.n_switch,
+        ).run_idl(txn)
+
+        CreateSwitchWithLocalnetCommand(
+            self.api,
+            self.interconnect_switch_name,
+            self.network_name,
+            related_resource=self.n_switch,
+        ).run_idl(txn)
+
+        ConnectRouterToSwitchCommand(
+            self.api,
+            self.router_name,
+            self.interconnect_switch_name,
+            self.lrp_mac,
+            lrp_ips=self.gw_ips,
+            related_resource=self.n_switch,
+        ).run_idl(txn)
+
+        lrp = helpers.get_lrp_name(self.router_name, self.interconnect_switch_name)
+        ovs_cmd.DbSetCommand(
+            self.api,
+            'Logical_Router_Port',
+            lrp,
+            external_ids={
+                constants.BGP_LRP_TO_NEUTRON: self.interconnect_switch_name,
+            },
+        ).run_idl(txn)
+
+        if self.gw_ips:
+            ReconcileMainRouterRoutesForProviderCommand(
+                self.api,
+                self.interconnect_switch_name,
+                self.gw_ips,
+                related_switch=self.n_switch,
+            ).run_idl(txn)
+
+
+class DeleteNeutronSwitchCommand(ovs_cmd.BaseCommand):
+    def __init__(self, api, switch):
+        super().__init__(api)
+        self.switch = switch
+
+    def _delete_routes_and_policies(self, txn):
+        main_router_name = bgp_config.get_main_router_name()
+
+        routes =  _run_idl_command(ovs_cmd.DbFindCommand(
+            self.api,
+            'Logical_Router_Static_Route',
+            ('external_ids', '=', {
+                constants.RELATED_RESOURCE_TAG: str(
+                    self.switch.uuid)}),
+            row=True,
+        ), txn)
+        for route in routes:
+            nb_cmd.LrRouteDelCommand(
+                self.api,
+                main_router_name,
+                prefix=route.ip_prefix,
+                nexthop=route.nexthop,
+                if_exists=True,
+            ).run_idl(txn)
+
+        policies = _run_idl_command(ovs_cmd.DbFindCommand(
+            self.api,
+            'Logical_Router_Policy',
+            ('external_ids', '=', {
+                constants.RELATED_RESOURCE_TAG: str(
+                    self.switch.uuid)}),
+            row=True,
+        ), txn)
+
+        for policy in policies:
+            nb_cmd.LrPolicyDelCommand(
+                self.api,
+                main_router_name,
+                priority=policy.priority,
+                match=policy.match,
+                if_exists=True,
+            ).run_idl(txn)
+
+    def _delete_ports(self, txn):
+        ports = _run_idl_command(ovs_cmd.DbFindCommand(
+            self.api,
+            'Logical_Switch_Port',
+            ('external_ids', '=', {
+                constants.RELATED_RESOURCE_TAG: str(
+                    self.switch.uuid)}),
+            row=True,
+        ), txn)
+
+        for port in ports:
+            if port.type == ovn_const.LSP_TYPE_ROUTER:
+                nb_cmd.LrpDelCommand(
+                    self.api,
+                    port.options['router-port'],
+                    if_exists=True,
+                ).run_idl(txn)
+            nb_cmd.LspDelCommand(
+                self.api,
+                port.name,
+                if_exists=True,
+            ).run_idl(txn)
+
+    def _delete_switch(self, txn):
+        switch = _run_idl_command(ovs_cmd.DbFindCommand(
+            self.api,
+            'Logical_Switch',
+            ('external_ids', '=', {
+                constants.RELATED_RESOURCE_TAG: str(
+                    self.switch.uuid)}),
+            row=True,
+        ), txn)[0]
+        nb_cmd.LsDelCommand(
+            self.api,
+            switch.name,
+            if_exists=True,
+        ).run_idl(txn)
+
+    def run_idl(self, txn):
+        self._delete_routes_and_policies(txn)
+        self._delete_ports(txn)
+        self._delete_switch(txn)
+
+
+class ReconcileMainRouterRoutesForProviderCommand(ovs_cmd.BaseCommand):
+    def __init__(self, api, interconnect_switch_name, gw_ips,
+                 related_switch):
+        super().__init__(api)
+        self.interconnect_switch_name = interconnect_switch_name
+        self.gw_ips = gw_ips
+        self.router = helpers.get_main_router(api)
+        self.related_switch = related_switch
+
+    def run_idl(self, txn):
+        lrp_interconnect_name = helpers.get_lrp_name(
+            self.router.name, self.interconnect_switch_name)
+        for lrp in helpers.lrps_to_chassis_routers(self.router):
+            ReconcileMainRouterRoutesAndPoliciesCommand(
+                self.api,
+                self.router,
+                lrp_interconnect_name,
+                lrp,
+                self.gw_ips,
+                related_resource=self.related_switch,
+            ).run_idl(txn)
+
+
+class ReconcileMainRouterRoutesForChassisCommand(ovs_cmd.BaseCommand):
+    def __init__(self, api, chassis_router):
+        super().__init__(api)
+        self.router = helpers.get_main_router(api)
+        self.chassis_router = chassis_router
+        lrp_name = helpers.get_lrp_name(self.router.name, self.chassis_router.name)
+        self.lrp = self.api.lookup('Logical_Router_Port', lrp_name)
+
+    def run_idl(self, txn):
+        for switch in helpers.get_all_provider_switches(self.api):
+            gw_ips = helpers.get_gw_ips(switch)
+            if not gw_ips:
+                continue
+            interconnect_switch_name = (
+                helpers.get_provider_interconnect_switch_name(switch.name))
+            interconnect_lrp_name = helpers.get_lrp_name(
+                self.router.name, interconnect_switch_name)
+            ReconcileMainRouterRoutesAndPoliciesCommand(
+                self.api,
+                self.router,
+                interconnect_lrp_name,
+                self.lrp,
+                gw_ips,
+            ).run_idl(txn)
+
+
+class ReconcileMainRouterRoutesAndPoliciesCommand(ovs_cmd.BaseCommand):
+    def __init__(self, api, router, interconnect_lrp_name, chassis_lrp, gw_ips,
+                 related_resource=None):
+        super().__init__(api)
+        self.router = router
+        self.interconnect_lrp_name = interconnect_lrp_name
+        self.chassis_lrp = chassis_lrp
+        self.gw_ips = gw_ips
+        self.related_resource = related_resource
+
+    def run_idl(self, txn):
+        lrp_peer_ip = helpers.get_lrp_peer_ip(self.api, self.chassis_lrp)
+        external_ids = {}
+
+        if self.related_resource:
+            external_ids[constants.RELATED_RESOURCE_TAG] = str(
+                self.related_resource.uuid)
+
+        LOG.debug("XXX adding policy and route with external_ids: %s", external_ids)
+
+        # An egress policy to reroute traffic to the chassis router that is
+        # local to the chassis where the traffic originated from
+        nb_cmd.LrPolicyAddCommand(
+            self.api,
+            self.router.name,
+            priority=10,
+            match=f'inport==\"{self.interconnect_lrp_name}\" '
+                    f'&& is_chassis_resident(\"cr-{self.chassis_lrp.name}\")',
+            action='reroute',
+            nexthops=[lrp_peer_ip],
+            may_exist=True,
+            external_ids=external_ids,
+        ).run_idl(txn)
+
+        # A ingress route from the chassis router to the interconnect switch
+        _LrRouteAddCommand(
+            self.api,
+            self.router.name,
+            self.gw_ips[0],
+            self.gw_ips[0].split('/')[0],
+            port=self.interconnect_lrp_name,
+            may_exist=True,
+            external_ids=external_ids,
+        ).run_idl(txn)
 
 
 class ReconcileRouterCommand(_LrAddCommand):
@@ -186,6 +462,30 @@ class ReconcileMainRouterCommand(ReconcileRouterCommand):
     def get_name(cls):
         return bgp_config.get_main_router_name()
 
+    def run_idl(self, txn):
+        super().run_idl(txn)
+
+        router_name = self.get_name()
+        # Create a fake LRP just to get the fake route in place
+        _LrpAddCommand(
+            self.api,
+            router_name,
+            f'{router_name}-dead-lrp',
+            mac=DEAD_MAC,
+            networks=['1.1.1.1/32'],
+            may_exist=True,
+        ).run_idl(txn)
+
+        # A fake route to get over the routing stage in routers logical flows
+        # This is required for the egress policy to work
+        nb_cmd.LrRouteAddCommand(
+            self.api,
+            router_name,
+            '0.0.0.0/0',
+            '1.1.1.1',
+            may_exist=True,
+        ).run_idl(txn)
+
 
 class ReconcileChassisRouterCommand(ReconcileRouterCommand):
     def __init__(self, api, name, chassis):
@@ -209,7 +509,7 @@ class ReconcileChassisRouterCommand(ReconcileRouterCommand):
         return f'{base_mac}:{hex_str[0:2]}:{hex_str[2:4]}'
 
 
-class IndexAllChassis(cmd.BaseCommand):
+class IndexAllChassis(ovs_cmd.BaseCommand):
     def run_idl(self, txn):
         used_indexes = set()
         chassis_without_index = []
@@ -239,18 +539,24 @@ class IndexAllChassis(cmd.BaseCommand):
             for c in self.api.tables['Chassis'].rows.values()]
 
 
-class ConnectRouterToSwitchCommand(cmd.BaseCommand):
-    def __init__(self, api, router_name, switch_name, lrp_mac, lrp_ip=None):
+class ConnectRouterToSwitchCommand(ovs_cmd.BaseCommand):
+    def __init__(self, api, router_name, switch_name, lrp_mac, lrp_ips=None,
+                 related_resource=None):
         super().__init__(api)
         self.router_name = router_name
         self.switch_name = switch_name
         self.lrp_mac = lrp_mac
-        self.lrp_ip = lrp_ip
+        self.lrp_ips = lrp_ips
+        self.related_resource = related_resource
 
     def run_idl(self, txn):
+        external_ids = {}
+        if self.related_resource:
+            external_ids[constants.RELATED_RESOURCE_TAG] = str(
+                self.related_resource.uuid)
         lrp_name = helpers.get_lrp_name(self.router_name, self.switch_name)
-        if self.lrp_ip:
-            networks = [self.lrp_ip]
+        if self.lrp_ips:
+            networks = self.lrp_ips
         else:
             networks = []
         _LrpAddCommand(
@@ -259,6 +565,7 @@ class ConnectRouterToSwitchCommand(cmd.BaseCommand):
             lrp_name,
             mac=self.lrp_mac,
             networks=networks,
+            external_ids=external_ids,
         ).run_idl(txn)
 
         lsp_name = helpers.get_lsp_name(self.switch_name, self.router_name)
@@ -269,20 +576,21 @@ class ConnectRouterToSwitchCommand(cmd.BaseCommand):
             addresses=ovn_constants.DEFAULT_ADDR_FOR_LSP_WITH_PEER,
             type=ovn_constants.LSP_TYPE_ROUTER,
             options={'router-port': lrp_name},
+            external_ids=external_ids,
         ).run_idl(txn)
 
 
 class ConnectChassisRouterToSwitchCommand(ConnectRouterToSwitchCommand):
     def __init__(
-            self, api, router_name, switch_name, lrp_mac, lrp_ip,
+            self, api, router_name, switch_name, lrp_mac, lrp_ips,
             network_name):
-        super().__init__(api, router_name, switch_name, lrp_mac, lrp_ip)
+        super().__init__(api, router_name, switch_name, lrp_mac, lrp_ips)
         self.network_name = network_name
 
     def run_idl(self, txn):
         super().run_idl(txn)
         lrp_name = helpers.get_lrp_name(self.router_name, self.switch_name)
-        cmd.DbSetCommand(
+        ovs_cmd.DbSetCommand(
             self.api,
             'Logical_Router_Port',
             lrp_name,
@@ -293,7 +601,7 @@ class ConnectChassisRouterToSwitchCommand(ConnectRouterToSwitchCommand):
         ).run_idl(txn)
 
 
-class ConnectRouterToMainRouterCommand(cmd.BaseCommand):
+class ConnectRouterToMainRouterCommand(ovs_cmd.BaseCommand):
     def __init__(self, api, router_name, chassis, hcg):
         super().__init__(api)
         self.router_name = router_name
@@ -329,6 +637,7 @@ class ConnectRouterToMainRouterCommand(cmd.BaseCommand):
         lrp_main_ip = helpers.InternalIpManager.get_ip_cidr(
             self.chassis_index, constants.LRP_MAIN_ROUTER_TO_CHASSIS)
 
+        # A port on the chassis router
         _LrpAddCommand(
             self.api,
             self.router_name,
@@ -338,6 +647,7 @@ class ConnectRouterToMainRouterCommand(cmd.BaseCommand):
             peer=lrp_main
         ).run_idl(txn)
 
+        # A port on the main router
         _LrpAddCommand(
             self.api,
             main_router_name,
@@ -347,10 +657,13 @@ class ConnectRouterToMainRouterCommand(cmd.BaseCommand):
             peer=lrp_ch,
             ha_chassis_group=self.hcg,
             options={'dynamic-routing-maintain-vrf': 'true'},
+            external_ids={
+                constants.BGP_LRP_TO_CHASSIS: self.router_name,
+            },
         ).run_idl(txn)
 
 
-class ReconcileChassisCommand(cmd.BaseCommand):
+class ReconcileChassisCommand(ovs_cmd.BaseCommand):
     """Reconcile all BGP components for a chassis
 
     The command reconciles the chassis router and all its configured peer
@@ -379,11 +692,11 @@ class ReconcileChassisCommand(cmd.BaseCommand):
             self.chassis.name, 10).run_idl(txn)
 
         router_name = helpers.get_chassis_router_name(self.hostname)
-        ReconcileChassisRouterCommand(
+        chassis_router = _run_idl_command(ReconcileChassisRouterCommand(
             self.api,
             router_name,
             self.chassis,
-        ).run_idl(txn)
+        ), txn)
 
         # Connect chassis router to the main router
         ConnectRouterToMainRouterCommand(
@@ -391,6 +704,11 @@ class ReconcileChassisCommand(cmd.BaseCommand):
             router_name,
             self.chassis,
             hcg,
+        ).run_idl(txn)
+
+        ReconcileMainRouterRoutesForChassisCommand(
+            self.api,
+            chassis_router,
         ).run_idl(txn)
 
         router_name = helpers.get_chassis_router_name(self.hostname)
@@ -409,7 +727,7 @@ class ReconcileChassisCommand(cmd.BaseCommand):
             ).run_idl(txn)
 
 
-class ReconcileChassisPeerCommand(cmd.BaseCommand):
+class ReconcileChassisPeerCommand(ovs_cmd.BaseCommand):
     """The command reconciles a BGP peer connection for a chassis
 
     The BGP peer connection is based on the BGP bridge chassis configuration.
@@ -459,7 +777,7 @@ class ReconcileChassisPeerCommand(cmd.BaseCommand):
             self.router_name,
             self.switch_name,
             lrp_mac=lrp_mac,
-            lrp_ip=self.lrp_ip,
+            lrp_ips=[self.lrp_ip],
             network_name=self.network_name,
         ).run_idl(txn)
 
@@ -477,9 +795,7 @@ class ReconcileChassisPeerCommand(cmd.BaseCommand):
         main_router_lrp_ip = helpers.InternalIpManager.get_ip(
             self.chassis_index, constants.LRP_MAIN_ROUTER_TO_CHASSIS)
 
-        inport_lrp_name = helpers.get_lrp_name(
-            self.router_name, self.switch_name)
-        match=f'inport==\"{inport_lrp_name}\"'
+        match=f'inport==\"{helpers.get_lrp_name(self.router_name, self.switch_name)}\"'
         nb_cmd.LrPolicyAddCommand(
             self.api,
             self.router_name,
@@ -491,7 +807,7 @@ class ReconcileChassisPeerCommand(cmd.BaseCommand):
         ).run_idl(txn)
 
 
-class FullSyncBGPTopologyCommand(cmd.BaseCommand):
+class FullSyncBGPTopologyCommand(ovs_cmd.BaseCommand):
     def __init__(self, nb_api, sb_api, chassis):
         super().__init__(nb_api)
         self.chassis = chassis
@@ -500,8 +816,18 @@ class FullSyncBGPTopologyCommand(cmd.BaseCommand):
     def run_idl(self, txn):
         LOG.debug("BGP full sync topology started")
         self.reconcile_central(txn)
+        self.reconcile_neutron_switches(txn)
         self.reconcile_all_chassis(txn)
         LOG.debug("BGP full sync topology completed")
+
+    def reconcile_neutron_switches(self, txn):
+        for switch in helpers.get_all_provider_switches(self.api):
+            gw_ips = helpers.get_gw_ips(switch)
+            ReconcileNeutronSwitchCommand(
+                self.api,
+                switch,
+                gw_ips,
+            ).run_idl(txn)
 
     def reconcile_all_chassis(self, txn):
         for chassis in self.chassis:
