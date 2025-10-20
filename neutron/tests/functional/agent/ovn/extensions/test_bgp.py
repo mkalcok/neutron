@@ -120,3 +120,22 @@ class BGPExtensionTestCase(test_ovn_neutron_agent.TestOVNNeutronAgentBase):
 
         expected_bms = 'physnet:bridge'
         self._check_bridge_mappings(expected_bms)
+
+    def test_add_chassis_peer_connections(self):
+        bgp_ext = self.ovn_agent[constants.AGENT_BGP_EXT_NAME]
+        peer_connection = 'net1;192.168.1.1/30;192.168.1.2'
+        bgp_ext.add_chassis_peer_connections(peer_connection)
+
+        chassis_ext_isd = bgp_ext.get_chassis_external_ids()
+        self.assertEqual(
+            peer_connection,
+            chassis_ext_isd.get(constants.CHASSIS_PEER_CONNECTIONS))
+
+        new_p_connection = 'net2;192.168.1.3/30;192.168.1.4'
+        bgp_ext.add_chassis_peer_connections(new_p_connection)
+
+        chassis_ext_isd = bgp_ext.get_chassis_external_ids()
+        expected_p_connections = f"{peer_connection},{new_p_connection}"
+        self.assertEqual(
+            expected_p_connections,
+            chassis_ext_isd.get(constants.CHASSIS_PEER_CONNECTIONS))

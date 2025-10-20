@@ -170,4 +170,5 @@ class NewBgpBridgeEvent(BGPAgentEvent):
         return self._has_nic_iface(row)
 
     def run(self, event, row, old):
-        self.bgp_agent.create_bgp_bridge(row.name)
+        bgp_bridge = self.bgp_agent.create_bgp_bridge(row.name)
+        bgp_bridge.discover_bgp_peer_in_thread()

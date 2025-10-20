@@ -31,3 +31,5 @@ AGENT_BGP_PEER_BRIDGES = 'bgp-peer-bridges'
 AGENT_BGP_EXT_NAME = 'ovn-bgp'
 
 BGP_BRIDGE_NIC_TYPES = ('', 'system')
+
+BGP_PORT_NUMBER = 179

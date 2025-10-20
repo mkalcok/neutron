@@ -13,12 +13,54 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
+import psutil
+import socket
+import threading
 
+import netaddr
 from oslo_log import log
 
 from neutron.agent.common import ovs_lib
+from neutron.agent.linux import ip_lib
+from neutron.agent.ovn.extensions.bgp import exceptions as exc
+from neutron.services.bgp import constants
 
 LOG = log.getLogger(__name__)
+
+
+def get_bgp_protocol_port_number():
+    try:
+        # Get it from the operating system first
+        return socket.getservbyname('bgp', 'tcp')
+    except OSError:
+        # If not found, use the default port number
+        return constants.BGP_PORT_NUMBER
+
+
+def _find_bgp_connections(source_ip_list):
+    """Find all remote peer IPs connected to a specific local source IP.
+
+    returns a list of tuples of strings (source_ip_cidr, peer_ip)
+    """
+    found_peers = set()
+
+    source_ip_dict = {str(ip.ip): ip for ip in source_ip_list}
+
+    bgp_port_number = get_bgp_protocol_port_number()
+
+    all_connections = psutil.net_connections(kind='tcp')
+    for conn in all_connections:
+        # Established connection with our monitored source IP and either source
+        # or destination port is BGP port
+        if (conn.laddr and conn.status == psutil.CONN_ESTABLISHED and
+                conn.laddr.ip in source_ip_dict and
+                conn.raddr and bgp_port_number in [
+                    conn.raddr.port, conn.laddr.port]):
+            found_peers.add(
+                (str(source_ip_dict[conn.laddr.ip]), conn.raddr.ip))
+
+    LOG.debug("Found BGP connection peers: %s", found_peers)
+    return list(found_peers)
 
 
 class Bridge:
@@ -42,7 +84,99 @@ class BGPChassisBridge(Bridge):
     The BGP bridge is the provider bridge that connects a chassis to a BGP
     physical interface connected to a BGP peer, typically a leaf switch.
     """
+    def __init__(self, bgp_agent_api, name):
+        super().__init__(bgp_agent_api, name)
+        self.stop_bgp_discovery_event = threading.Event()
+        self.bgp_discovery_thread = None
+
     def __str__(self):
         return f"BGPChassisBridge(name={self.name})"
 
     __repr__ = __str__
+
+    @property
+    def exists(self):
+        return self.ovs_bridge.bridge_exists(self.name)
+
+    @property
+    def ips(self):
+        return [netaddr.IPNetwork(ip['cidr'])
+                for ip in ip_lib.get_devices_with_ip(
+                    namespace=None, name=self.name)]
+
+    def discover_bgp_peer_in_thread(self):
+        """Spawn a thread to discover the BGP peer IP"""
+        self.bgp_discovery_thread = threading.Thread(
+            target=self._discover_bgp_peer,
+            name=f"BGP-Peer-Discovery-{self.name}"
+        )
+        self.bgp_discovery_thread.daemon = True
+        self.bgp_discovery_thread.start()
+
+    def stop_bgp_peer_discovery_thread(self):
+        self.stop_bgp_discovery_event.set()
+        if self.bgp_discovery_thread:
+            self.bgp_discovery_thread.join()
+            self.bgp_discovery_thread = None
+
+    def _discover_bgp_peer(self):
+        """Poll until BGP peer connection is found, then signal and exit"""
+        LOG.debug("BGP peer discovery polling started for bridge %s",
+                  self.name)
+
+        while not self.stop_bgp_discovery_event.is_set():
+            if not self.exists:
+                LOG.debug("Bridge %s no longer exists, stopping peer "
+                          "discovery", self.name)
+                return
+
+            try:
+                peer_connection = self.get_chassis_peer_connections_str()
+            except exc.NoBGPConnectionException:
+                pass
+            else:
+                LOG.info("Discovered BGP peer for bridge %s: %s",
+                         self.name, peer_connection)
+
+                # Update chassis external IDs with peer connection
+                # This must happen BEFORE signaling, as it triggers the
+                # creation of logical switches and patch ports by OVN
+                # controller
+                try:
+                    self.bgp_agent_api.add_chassis_peer_connections(
+                        peer_connection)
+                    LOG.debug("Updated chassis peer connections for bridge %s",
+                              self.name)
+                except Exception as e:
+                    LOG.error("Failed to update chassis peer connections for "
+                             "bridge %s: %s", self.name, e)
+
+                # This stops the thread
+                return
+
+            self.stop_bgp_discovery_event.wait(1.0)
+
+        LOG.debug("BGP peer discovery stopped for bridge %s", self.name)
+
+    def get_bgp_connection_tuple(self):
+        found_peers = _find_bgp_connections(self.ips)
+
+        peer_connections = None
+        if len(found_peers) > 1:
+            LOG.info("Found multiple connections from BGP bridge %s, "
+                     "preferring IPv4", self.name)
+            peer_connections = [conn for conn in found_peers
+                                if netaddr.IPAddress(conn[0]).version == 4]
+        elif len(found_peers) == 0:
+            LOG.warning("No connections found from BGP bridge %s", self.name)
+        else:
+            peer_connections = found_peers[0]
+
+        if peer_connections:
+            return peer_connections
+        raise exc.NoBGPConnectionException(
+            f"No BGP connection found for {self.name}")
+
+    def get_chassis_peer_connections_str(self):
+        peer_connections = self.get_bgp_connection_tuple()
+        return f'{self.name};{peer_connections[0]};{peer_connections[1]}'

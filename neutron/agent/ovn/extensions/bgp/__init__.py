@@ -15,9 +15,11 @@
 
 from oslo_log import log
 
+from neutron.agent.ovn.agent import ovsdb
 from neutron.agent.ovn.extensions.bgp import bridge
 from neutron.agent.ovn.extensions.bgp import events
 from neutron.agent.ovn.extensions import extension_manager as ovn_ext_mgr
+from neutron.services.bgp import constants
 
 LOG = log.getLogger(__name__)
 
@@ -39,6 +41,10 @@ class BGPAgentExtension(ovn_ext_mgr.OVNAgentExtension):
         return "BGP agent extension"
 
     @property
+    def chassis_name(self):
+        return ovsdb.get_own_chassis_name(self.agent_api.ovs_idl)
+
+    @property
     def ovs_idl_events(self):
         return [
             events.CreateLocalOVSEvent,
@@ -55,7 +61,9 @@ class BGPAgentExtension(ovn_ext_mgr.OVNAgentExtension):
 
     @property
     def sb_idl_tables(self):
-        return []
+        return [
+            'Chassis',
+        ]
 
     @property
     def sb_idl_events(self):
@@ -65,3 +73,30 @@ class BGPAgentExtension(ovn_ext_mgr.OVNAgentExtension):
         bgp_bridge = bridge.BGPChassisBridge(self, bridge_name)
         self.bgp_bridges[bridge_name] = bgp_bridge
         return bgp_bridge
+
+    def destroy_bgp_bridge(self, bridge_name):
+        bgp_bridge = self.bgp_bridges.pop(bridge_name)
+        bgp_bridge.stop_bgp_peer_discovery_thread()
+
+    def update_chassis_external_ids(self, external_ids):
+        self.agent_api.sb_idl.db_set(
+            'Chassis', self.chassis_name,
+            external_ids=external_ids).execute(check_error=True)
+
+    def get_chassis_external_ids(self):
+        return self.agent_api.sb_idl.db_get(
+            'Chassis', self.chassis_name,
+            'external_ids').execute(check_error=True)
+
+    def add_chassis_peer_connections(self, peer_connection):
+        existing_peer_connections = self.get_chassis_external_ids().get(
+            constants.CHASSIS_PEER_CONNECTIONS, '')
+        if existing_peer_connections:
+            peer_connections = existing_peer_connections.split(',')
+        else:
+            peer_connections = []
+        if peer_connection not in peer_connections:
+            peer_connections.append(peer_connection)
+            self.update_chassis_external_ids({
+                constants.CHASSIS_PEER_CONNECTIONS: ','.join(peer_connections)
+            })
