@@ -73,32 +73,29 @@ class BGPExtensionTestCase(test_ovn_neutron_agent.TestOVNNeutronAgentBase):
         return self.ovn_agent.ovs_idl.db_get(
             'Open_vSwitch', '.',
             'external_ids').execute(
-                check_error=True).get('ovn-bridge-mappings')
+                check_error=True).get('ovn-bridge-mappings', '')
 
     def _check_bridge_mappings(self, expected_bms):
         def wait_for_bms():
             bms = self._get_bridge_mappings()
-            return bms == expected_bms
+            return sorted(bms.split(',')) == sorted(expected_bms.split(','))
 
         utils.wait_until_true(
             wait_for_bms,
             sleep=0.1,
             timeout=5,
             exception=Exception(
-                "Expected bridge mappings %s were not configured, got %s" %
-                (expected_bms, self._get_bridge_mappings())
-            )
+                "Expected bridge mappings %s were not configured" %
+                expected_bms)
         )
 
     def test_bgp_extension_configures_bridge_mappings(self):
         self.ovn_agent.ovs_idl.db_set(
             'Open_vSwitch', '.',
-            external_ids={'ovn-bridge-mappings': 'physnet:bridge'}).execute(
-                check_error=True)
-        self.ovn_agent.ovs_idl.db_set(
-            'Open_vSwitch', '.',
-            external_ids={'bgp-peer-bridges': 'bgp-br-1,bgp-br-2'}).execute(
-                check_error=True)
+            external_ids={
+                'ovn-bridge-mappings': 'physnet:bridge',
+                constants.AGENT_BGP_PEER_BRIDGES: 'bgp-br-1,bgp-br-2'}
+        ).execute(check_error=True)
         self.ovn_agent.ovs_idl.restart_connection()
 
         expected_bms = 'physnet:bridge,bgp-br-1:bgp-br-1,bgp-br-2:bgp-br-2'
