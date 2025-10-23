@@ -90,6 +90,7 @@ class BGPChassisBridge(Bridge):
         self.stop_bgp_discovery_event = threading.Event()
         self.bgp_discovery_thread = None
         self.lrp_mac = self._get_lrp_mac()
+        self.patch_port_ofport = self._get_bridge_patch_port_ofport()
 
     def __str__(self):
         return f"BGPChassisBridge(name={self.name})"
@@ -106,6 +107,13 @@ class BGPChassisBridge(Bridge):
                 for ip in ip_lib.get_devices_with_ip(
                     namespace=None, name=self.name)]
 
+    def bridge_ifaces(self):
+        ifaces = self.ovs_bridge.get_iface_name_list()
+        if not ifaces:
+            return []
+        return self.ovs_idl.db_list(
+            'Interface', ifaces, if_exists=True).execute(check_error=True)
+
     def _get_lrp_mac(self):
         ext_ids = {constants.BGP_CHASSIS_NETWORK_NAME: self.name}
         port_bindings = self.sb_idl.db_find_rows(
@@ -119,6 +127,17 @@ class BGPChassisBridge(Bridge):
                 return pb.mac[0].split(' ', 1)[0]
 
         return None
+
+    def _get_bridge_ofports_per_type(self, type):
+        return [
+            iface['ofport'] for iface in self.bridge_ifaces()
+            if iface['type'] == type]
+
+    def _get_bridge_patch_port_ofport(self):
+        patch_ports_ofports = self._get_bridge_ofports_per_type('patch')
+        if len(patch_ports_ofports) != 1:
+            return None
+        return patch_ports_ofports[0]
 
     def discover_bgp_peer_in_thread(self):
         """Spawn a thread to discover the BGP peer IP"""
@@ -196,3 +215,7 @@ class BGPChassisBridge(Bridge):
     def get_chassis_peer_connections_str(self):
         peer_connections = self.get_bgp_connection_tuple()
         return f'{self.name};{peer_connections[0]};{peer_connections[1]}'
+
+    def configure_flows(self):
+        # TODO(jlibosva) Implement flows configuration
+        pass

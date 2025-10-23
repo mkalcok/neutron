@@ -172,3 +172,49 @@ class BGPChassisBridgeConnectionTestCase(BgpConnectionTestHelper):
             sleep=0.1,
             timeout=10,
             exception=Exception("BGP discovery thread not stopped"))
+
+
+class BGPChassisBridgeTestCase(BgpTestCaseWithIdls):
+    def setUp(self):
+        super().setUp()
+        self.ovs_api = impl_idl.api_factory()
+        self.test_bridge = self.useFixture(
+            net_helpers.OVSBridgeFixture()).bridge
+        self.bgp_bridge = bridge.BGPChassisBridge(
+            FakeBgpAgentApi(self.sb_api),
+            self.test_bridge.br_name)
+
+    def test_bridge_ifaces(self):
+        with self.ovs_api.transaction(check_error=True) as txn:
+            txn.add(self.ovs_api.add_port(
+                self.test_bridge.br_name, 'patch-port', type='patch'))
+            txn.add(self.ovs_api.add_port(
+                self.test_bridge.br_name, 'internal-port', type='internal'))
+
+        expected_names = ['patch-port', 'internal-port']
+        ifaces = self.bgp_bridge.bridge_ifaces()
+        observed_names = [iface['name'] for iface in ifaces]
+        self.assertCountEqual(expected_names, observed_names)
+
+    def test__get_bridge_ofports_per_type(self):
+        with self.ovs_api.transaction(check_error=True) as txn:
+            txn.add(self.ovs_api.add_port(
+                self.test_bridge.br_name, 'patch-port', type='patch'))
+            txn.add(self.ovs_api.add_port(
+                self.test_bridge.br_name, 'internal-port', type='internal'))
+
+        for type in ['patch', 'internal']:
+            ofports = self.bgp_bridge._get_bridge_ofports_per_type(type)
+            self.assertEqual(1, len(ofports))
+
+    def test__get_bridge_patch_port_ofport(self):
+        with self.ovs_api.transaction(check_error=True) as txn:
+            txn.add(self.ovs_api.add_port(
+                self.test_bridge.br_name, 'patch-port', type='patch'))
+            txn.add(self.ovs_api.add_port(
+                self.test_bridge.br_name, 'internal-port', type='internal'))
+
+        ofport = self.bgp_bridge._get_bridge_patch_port_ofport()
+
+        # the patch port is not plugged anywhere, so it returns -1
+        self.assertEqual(-1, ofport)
