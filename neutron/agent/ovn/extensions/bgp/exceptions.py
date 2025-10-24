@@ -13,5 +13,9 @@
 # limitations under the License.
 
 
+class BridgeNicException(Exception):
+    pass
+
+
 class NoBGPConnectionException(Exception):
     pass
