@@ -138,9 +138,9 @@ class CreateLspLocalnetCommand(_LspAddCommand):
         lsp = self.api.lookup('Logical_Switch_Port', self.localnet_lsp_name)
 
         columns = {
-            'type': ovn_constants.LSP_TYPE_LOCALNET,
+            'type': ovn_const.LSP_TYPE_LOCALNET,
             'options': {'network_name': self.network_name},
-            'addresses': [ovn_constants.UNKNOWN_ADDR],
+            'addresses': [ovn_const.UNKNOWN_ADDR],
         }
 
         if self.related_resource:
@@ -573,8 +573,8 @@ class ConnectRouterToSwitchCommand(ovs_cmd.BaseCommand):
             self.api,
             self.switch_name,
             lsp_name,
-            addresses=ovn_constants.DEFAULT_ADDR_FOR_LSP_WITH_PEER,
-            type=ovn_constants.LSP_TYPE_ROUTER,
+            addresses=ovn_const.DEFAULT_ADDR_FOR_LSP_WITH_PEER,
+            type=ovn_const.LSP_TYPE_ROUTER,
             options={'router-port': lrp_name},
             external_ids=external_ids,
         ).run_idl(txn)
